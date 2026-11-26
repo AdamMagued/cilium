@@ -492,6 +492,12 @@ func (a *Allocator) selectAvailableID() (idpool.ID, string, idpool.ID) {
 	return 0, "", 0
 }
 
+// isInRange returns true if id is within the [min, max] range this allocator
+// allocates from.
+func (a *Allocator) isInRange(id idpool.ID) bool {
+	return id >= a.min && id <= a.max
+}
+
 // AllocatorKey is the interface to implement in order for a type to be used as
 // key for the allocator. The key's data is assumed to be a collection of
 // pkg/label.Label, and the functions reflect this somewhat.

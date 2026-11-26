@@ -288,7 +288,11 @@ func (c *cache) onDeleteLocked(id idpool.ID, key AllocatorKey, recreateMissingLo
 	}
 
 	delete(c.nextCache, id)
-	a.idPool.Insert(id)
+
+	// Only return IDs from this allocator's range to the pool.
+	if a.isInRange(id) {
+		a.idPool.Insert(id)
+	}
 
 	c.emitChange(AllocatorChange{Kind: AllocatorChangeDelete, ID: id, Key: key})
 
