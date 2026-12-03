@@ -821,7 +821,7 @@ func (p *DNSProxy) CheckAllowed(endpointID uint64, destPortProto restore.PortPro
 //   - So the client socket can not be left lingering around, as it causes network traffic destined
 //     for the source pod to be intercepted to the dnsproxy, which is exactly what we want but only
 //     until a DNS response has been received.
-func setSoMarks(fd int, ipFamily ipfamily.IPFamily, secId identity.NumericIdentity) error {
+func setSoMarks(fd int, ipFamily ipfamily.IPFamily, secId identity.NumericIdentity, transparent bool) error {
 	// Set SO_MARK to allow datapath to know these upstream packets from an egress proxy
 	mark := linux_defaults.MakeMagicMark(linux_defaults.MagicMarkEgress, secId)
 	err := unix.SetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_MARK, uint64(mark))
@@ -829,8 +829,9 @@ func setSoMarks(fd int, ipFamily ipfamily.IPFamily, secId identity.NumericIdenti
 		return fmt.Errorf("error setting SO_MARK: %w", err)
 	}
 
-	// Rest of the options are only set in the transparent mode.
-	if !option.Config.DNSProxyEnableTransparentMode {
+	// Rest of the options are only set when the dial uses transparent mode
+	// (binding to the original client source address).
+	if !transparent {
 		return nil
 	}
 
@@ -879,6 +880,22 @@ func setSoMarks(fd int, ipFamily ipfamily.IPFamily, secId identity.NumericIdenti
 	}
 
 	return nil
+}
+
+func newUpstreamDialer(ipFamily ipfamily.IPFamily, secID identity.NumericIdentity, localAddr net.Addr, transparent bool) net.Dialer {
+	return net.Dialer{
+		Timeout:   ProxyForwardTimeout,
+		LocalAddr: localAddr,
+		Control: func(network, address string, c syscall.RawConn) error {
+			var soerr error
+			if err := c.Control(func(su uintptr) {
+				soerr = setSoMarks(int(su), ipFamily, secID, transparent)
+			}); err != nil {
+				return err
+			}
+			return soerr
+		},
+	}
 }
 
 // ServeDNS handles individual DNS requests forwarded to the proxy, and meets
@@ -1051,30 +1068,21 @@ func (p *DNSProxy) ServeDNS(w dns.ResponseWriter, request *dns.Msg) {
 		ipFamily = ipfamily.IPv6()
 	}
 
-	dialer := net.Dialer{
-		Timeout: ProxyForwardTimeout,
-		Control: func(network, address string, c syscall.RawConn) error {
-			var soerr error
-			if err := c.Control(func(su uintptr) {
-				soerr = setSoMarks(int(su), ipFamily, ep.GetIdentity())
-			}); err != nil {
-				return err
-			}
-			return soerr
-		},
-	}
-
 	var key string
+	var localAddr net.Addr
 	targetServerAddrStr := targetServer.String()
 	// Do not use original source address if
 	// - not configured, or if
 	// - the source is known to be in the host networking namespace, or
 	// - the destination is known to be outside of the cluster, or
 	// - is the local host
-	if option.Config.DNSProxyEnableTransparentMode && !ep.IsHost() && !epAddr.IsLoopback() && targetServerID.IsCluster() && targetServerID != identity.ReservedIdentityHost {
-		dialer.LocalAddr = w.RemoteAddr()
+	transparent := option.Config.DNSProxyEnableTransparentMode && !ep.IsHost() && !epAddr.IsLoopback() && targetServerID.IsCluster() && targetServerID != identity.ReservedIdentityHost
+	if transparent {
+		localAddr = w.RemoteAddr()
 		key = sharedClientKey(protocol, epIPPort, targetServerAddrStr)
 	}
+
+	dialer := newUpstreamDialer(ipFamily, ep.GetIdentity(), localAddr, transparent)
 
 	conf := &dns.Client{
 		Net:            protocol,

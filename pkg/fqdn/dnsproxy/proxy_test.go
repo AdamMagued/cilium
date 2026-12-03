@@ -25,15 +25,18 @@ import (
 	"github.com/cilium/hive/hivetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
 	"github.com/cilium/cilium/api/v1/models"
 	cmtypes "github.com/cilium/cilium/pkg/clustermesh/types"
+	"github.com/cilium/cilium/pkg/datapath/linux/linux_defaults"
 	fakeipsec "github.com/cilium/cilium/pkg/datapath/linux/ipsec/fake"
 	"github.com/cilium/cilium/pkg/endpoint"
 	endpointtypes "github.com/cilium/cilium/pkg/endpoint/types"
 	fqdndns "github.com/cilium/cilium/pkg/fqdn/dns"
+	"github.com/cilium/cilium/pkg/fqdn/proxy/ipfamily"
 	"github.com/cilium/cilium/pkg/fqdn/restore"
 	"github.com/cilium/cilium/pkg/identity"
 	"github.com/cilium/cilium/pkg/identity/cache"
@@ -1770,4 +1773,207 @@ func newTestEndpointModel(id int, state endpoint.State) *models.EndpointChangeRe
 			endpointtypes.PropertyFakeEndpoint: true,
 		},
 	}
+}
+
+func TestPrivilegedSetSoMarksTransparentMode(t *testing.T) {
+	testutils.PrivilegedTest(t)
+
+	origTransparent := option.Config.DNSProxyEnableTransparentMode
+	origBPFTProxy := option.Config.EnableBPFTProxy
+	origLinger := option.Config.DNSProxySocketLingerTimeout
+	t.Cleanup(func() {
+		option.Config.DNSProxyEnableTransparentMode = origTransparent
+		option.Config.EnableBPFTProxy = origBPFTProxy
+		option.Config.DNSProxySocketLingerTimeout = origLinger
+	})
+
+	const secID = identity.NumericIdentity(1234)
+	expectedMark := linux_defaults.MakeMagicMark(linux_defaults.MagicMarkEgress, secID)
+
+	t.Run("non-transparent dial does not set reuse or transparent options", func(t *testing.T) {
+		option.Config.DNSProxyEnableTransparentMode = true
+		option.Config.EnableBPFTProxy = false
+		option.Config.DNSProxySocketLingerTimeout = 1
+
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = unix.Close(fd) })
+
+		require.NoError(t, setSoMarks(fd, ipfamily.IPv4(), secID, false))
+
+		mark, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK)
+		require.NoError(t, err)
+		assert.Equal(t, int(expectedMark), mark)
+
+		reuseAddr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR)
+		require.NoError(t, err)
+		assert.Equal(t, 0, reuseAddr)
+
+		reusePort, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT)
+		require.NoError(t, err)
+		assert.Equal(t, 0, reusePort)
+
+		transparent, err := unix.GetsockoptInt(fd, ipfamily.IPv4().SocketOptsFamily, ipfamily.IPv4().SocketOptsTransparent)
+		require.NoError(t, err)
+		assert.Equal(t, 0, transparent)
+
+		linger, err := unix.GetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER)
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), linger.Onoff)
+	})
+
+	t.Run("transparent dial sets transparent and reuse options", func(t *testing.T) {
+		option.Config.DNSProxyEnableTransparentMode = true
+		option.Config.EnableBPFTProxy = false
+		option.Config.DNSProxySocketLingerTimeout = 1
+
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = unix.Close(fd) })
+
+		require.NoError(t, setSoMarks(fd, ipfamily.IPv4(), secID, true))
+
+		mark, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK)
+		require.NoError(t, err)
+		assert.Equal(t, int(expectedMark), mark)
+
+		reuseAddr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR)
+		require.NoError(t, err)
+		assert.Equal(t, 1, reuseAddr)
+
+		reusePort, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT)
+		require.NoError(t, err)
+		assert.Equal(t, 1, reusePort)
+
+		transparent, err := unix.GetsockoptInt(fd, ipfamily.IPv4().SocketOptsFamily, ipfamily.IPv4().SocketOptsTransparent)
+		require.NoError(t, err)
+		assert.Equal(t, 1, transparent)
+
+		linger, err := unix.GetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER)
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), linger.Onoff)
+		assert.Equal(t, int32(1), linger.Linger)
+	})
+
+	t.Run("transparent dial with EnableBPFTProxy skips SO_REUSEPORT", func(t *testing.T) {
+		option.Config.DNSProxyEnableTransparentMode = true
+		option.Config.EnableBPFTProxy = true
+		option.Config.DNSProxySocketLingerTimeout = -1
+
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = unix.Close(fd) })
+
+		require.NoError(t, setSoMarks(fd, ipfamily.IPv4(), secID, true))
+
+		reuseAddr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR)
+		require.NoError(t, err)
+		assert.Equal(t, 1, reuseAddr)
+
+		reusePort, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT)
+		require.NoError(t, err)
+		assert.Equal(t, 0, reusePort)
+
+		transparent, err := unix.GetsockoptInt(fd, ipfamily.IPv4().SocketOptsFamily, ipfamily.IPv4().SocketOptsTransparent)
+		require.NoError(t, err)
+		assert.Equal(t, 1, transparent)
+	})
+}
+
+func TestPrivilegedUpstreamDialerNoSourcePortCollision(t *testing.T) {
+	testutils.PrivilegedTest(t)
+
+	origTransparent := option.Config.DNSProxyEnableTransparentMode
+	origBPFTProxy := option.Config.EnableBPFTProxy
+	t.Cleanup(func() {
+		option.Config.DNSProxyEnableTransparentMode = origTransparent
+		option.Config.EnableBPFTProxy = origBPFTProxy
+	})
+	option.Config.DNSProxyEnableTransparentMode = true
+	option.Config.EnableBPFTProxy = false
+
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+	targetAddr := pc.LocalAddr().String()
+
+	const numSockets = 64
+	conns := make([]net.Conn, 0, numSockets)
+	ports := make(map[int]struct{}, numSockets)
+	dialer := newUpstreamDialer(ipfamily.IPv4(), identity.NumericIdentity(1234), nil, false)
+
+	for range numSockets {
+		conn, err := dialer.Dial("udp4", targetAddr)
+		require.NoError(t, err)
+		conns = append(conns, conn)
+
+		udpAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+		require.True(t, ok)
+		_, dup := ports[udpAddr.Port]
+		assert.False(t, dup, "duplicate ephemeral source port %d assigned to non-transparent upstream socket", udpAddr.Port)
+		ports[udpAddr.Port] = struct{}{}
+	}
+	t.Cleanup(func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+
+	// Verify socket options on one of the non-transparent dialed connections.
+	udpConn, ok := conns[0].(*net.UDPConn)
+	require.True(t, ok)
+	rawConn, err := udpConn.SyscallConn()
+	require.NoError(t, err)
+	var sockErr error
+	require.NoError(t, rawConn.Control(func(fd uintptr) {
+		reuseAddr, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		assert.Equal(t, 0, reuseAddr)
+
+		reusePort, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		assert.Equal(t, 0, reusePort)
+	}))
+	require.NoError(t, sockErr)
+
+	// Verify transparent dialer with an explicit local address sets the transparent options.
+	localBind := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}
+	tDialer := newUpstreamDialer(ipfamily.IPv4(), identity.NumericIdentity(1234), localBind, true)
+	tConn, err := tDialer.Dial("udp4", targetAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tConn.Close() })
+
+	tUDPConn, ok := tConn.(*net.UDPConn)
+	require.True(t, ok)
+	tRawConn, err := tUDPConn.SyscallConn()
+	require.NoError(t, err)
+	require.NoError(t, tRawConn.Control(func(fd uintptr) {
+		reuseAddr, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		assert.Equal(t, 1, reuseAddr)
+
+		reusePort, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		assert.Equal(t, 1, reusePort)
+
+		transparent, err := unix.GetsockoptInt(int(fd), ipfamily.IPv4().SocketOptsFamily, ipfamily.IPv4().SocketOptsTransparent)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		assert.Equal(t, 1, transparent)
+	}))
+	require.NoError(t, sockErr)
 }
